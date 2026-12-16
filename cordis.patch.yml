@@ -1,0 +1,3 @@
+- insert:
+    - id: project-manager
+      name: '@local/dsh-project-manager'

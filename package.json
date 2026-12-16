@@ -1,0 +1,29 @@
+{
+  "name": "dsh-project-manager",
+  "version": "0.1.0",
+  "description": "DSH workspace session dispatch, progress reporting, and permanent session deletion",
+  "type": "module",
+  "license": "MIT",
+  "private": false,
+  "repository": { "type": "git", "url": "https://github.com/FJCPC-EDU/dsh-project-manager.git" },
+  "homepage": "https://github.com/FJCPC-EDU/dsh-project-manager",
+  "bugs": { "url": "https://github.com/FJCPC-EDU/dsh-project-manager/issues" },
+  "engines": { "dsh": ">=0.2.3" },
+  "exports": {
+    ".": "./host.mjs",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": ["host.mjs", "delete-session.mjs", "client.js", "cordis.patch.yml", "locale", "icon.svg", "README.md"],
+  "scripts": { "test": "node --check host.mjs && node --check client.js && node --check delete-session.mjs && node test-delete-session.mjs && node test-host.mjs" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar", "@deepseek-ai/dsh-client-ui-workspace"]
+    }
+  }
+}
