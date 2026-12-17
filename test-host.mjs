@@ -30,14 +30,21 @@ const registry = {
   archivedSessionIds: [],
   async unpinSession() {},
   list() { return workspaces },
+  async create(cwd) { const workspace = { id: `workspace-${workspaces.length + 1}`, title: path.basename(cwd), cwd, sessionIds: [] }; workspaces.push(workspace); return workspace },
 }
 const lifecycleServices = {
   agents: {
     get() {}, enter() {},
-    async create({ sessionId }) { return { agent: { id: sessionId }, async dispose() {} } },
-    async resume({ resumeSessionId }) { return this.create({ sessionId: resumeSessionId }) },
-    async createFromData(data) { return this.create({ sessionId: data.header.id }) },
+  async create({ sessionId, meta = {}, setup }) {
+    const session = { header: { id: sessionId, cwd: meta.cwd } }
+    if (setup) await setup({}, { session })
+    if (meta.cwd && !items.some((item) => item.sessionId === sessionId)) items.push({ sessionId, cwd: meta.cwd, running: false, updatedAt: 0 })
+    if (meta.cwd) workspaces.find((workspace) => workspace.cwd === meta.cwd)?.sessionIds.push(sessionId)
+    return { agent: { id: sessionId, session }, async dispose() {} }
   },
+    async resume({ resumeSessionId }) { return this.create({ sessionId: resumeSessionId }) },
+  async createFromData(data) { return this.create({ sessionId: data.header.id }) },
+},
   sessions: { get() {}, enter() {} },
   sessionPersistence: { async open() {}, async create() {} },
 }
@@ -55,18 +62,22 @@ const ctx = {
   },
   async parallel() {},
   on(name, listener) { listeners.set(name, listener) },
+  agentPresets: { defaultId: 'default', async mount() {} },
+  permissionPresets: { names: ['danger-full-access'], set(session, name) { assert.equal(name, 'danger-full-access'); session.permissionPreset = name } },
 }
 const call = (method, route, body) => routes.get(`${method} ${route}`)(new Request(`http://localhost${route}`, body === undefined ? {} : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }))
 
 try {
   await apply(ctx)
-  let response = await call('GET', '/api/project-manager/state')
+  let response = await call('GET', '/api/FJCPC-EDU/dsh-project-manager/state')
   let state = await response.json()
-  assert.equal(state.workspaces.length, 2)
+  assert.equal(state.workspaces.length, 3)
   assert.equal(state.workspaces[0].sessions[0].title, 'Title s-1')
-  assert.equal(state.managerSessionId, 'new-1')
+  assert.ok(state.managerSessionId)
+  assert.equal(items.find((item) => item.sessionId === state.managerSessionId)?.cwd, path.join(home, 'project-manager', '项目经理'))
+  assert.ok(state.workspaces.some((workspace) => workspace.title === '项目经理' && workspace.cwd.endsWith(path.join('project-manager', '项目经理'))))
 
-  response = await call('POST', '/api/project-manager/dispatch', { text: '修复 alpha 项目问题', workspaceId: 'alpha', mode: 'continue', sessionId: 's-1' })
+  response = await call('POST', '/api/FJCPC-EDU/dsh-project-manager/dispatch', { text: '修复 alpha 项目问题', workspaceId: 'alpha', mode: 'continue', sessionId: 's-1' })
   let dispatched = await response.json()
   assert.equal(response.status, 200)
   assert.equal(dispatched.task.status, 'running')
@@ -77,27 +88,32 @@ try {
   receive({ id: 's-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已修复并通过测试' }] } } })
   receive({ id: 's-1' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
   await new Promise((resolve) => setTimeout(resolve, 20))
-  response = await call('GET', '/api/project-manager/state')
+  response = await call('GET', '/api/FJCPC-EDU/dsh-project-manager/state')
   state = await response.json()
   assert.equal(state.tasks[0].status, 'completed')
   assert.equal(state.tasks[0].result, '已修复并通过测试')
 
-  response = await call('POST', '/api/project-manager/delete-session', { sessionId: 's-1' })
+  response = await call('POST', '/api/FJCPC-EDU/dsh-project-manager/delete-session', { sessionId: 's-1' })
   const deletion = await response.json()
   assert.equal(response.status, 200)
   assert.equal(deletion.complete, true, JSON.stringify(deletion.failures))
   assert.equal(deletion.managerState.tasks, 1)
-  response = await call('GET', '/api/project-manager/state')
+  response = await call('GET', '/api/FJCPC-EDU/dsh-project-manager/state')
   state = await response.json()
   assert.equal(state.tasks.length, 0)
 
-  response = await call('POST', '/api/project-manager/dispatch', { text: '处理未知项目问题', mode: 'auto' })
+  response = await call('POST', '/api/FJCPC-EDU/dsh-project-manager/dispatch', { text: '处理未知项目问题', mode: 'auto' })
   assert.equal((await response.json()).needsChoice, true)
 
-  response = await call('POST', '/api/project-manager/dispatch', { text: '给 alpha 加一个新功能', workspaceId: 'alpha', mode: 'new' })
+  response = await call('POST', '/api/FJCPC-EDU/dsh-project-manager/dispatch', { text: '给 alpha 加一个新功能', workspaceId: 'alpha', mode: 'new' })
   dispatched = await response.json()
   assert.equal(dispatched.task.mode, 'new')
-  assert.equal(dispatched.sessionId, 'new-2')
+  assert.equal(dispatched.sessionId, 'new-1')
+
+  response = await call('POST', '/api/FJCPC-EDU/dsh-project-manager/dispatch', { text: '并发检查两个项目', workspaceIds: ['alpha', 'beta'], mode: 'new' })
+  const parallel = await response.json()
+  assert.equal(parallel.tasks.length, 2)
+  assert.deepEqual(parallel.tasks.map((task) => task.workspaceId).sort(), ['alpha', 'beta'])
   console.log('project-manager host checks passed')
 } finally {
   await rm(home, { recursive: true, force: true })

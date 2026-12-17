@@ -4,10 +4,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { deleteSession, installSessionDeleteFilter } from './delete-session.mjs'
 
-export const name = '@local/dsh-project-manager'
-export const inject = ['connection', 'agents', 'sessionController', 'sessionQuery', 'sessionPersistence', 'sessions', 'workspaceRegistry', 'schedule']
+export const name = 'dsh-project-manager'
+export const inject = ['connection', 'agents', 'agentPresets', 'permissionPresets', 'sessionController', 'sessionQuery', 'sessionPersistence', 'sessions', 'workspaceRegistry', 'schedule']
 
+const API = '/api/FJCPC-EDU/dsh-project-manager'
 const DATA_DIR = path.join(process.env.DSH_PROFILE_DIR || process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'project-manager')
+const MANAGER_CWD = path.join(DATA_DIR, '项目经理')
 const DATA_FILE = path.join(DATA_DIR, 'state.json')
 const MAX_TASKS = 500
 let ctxRef
@@ -87,6 +89,7 @@ async function workspaceSnapshot() {
       id: String(workspace.id || workspace.key || cwd || workspace.title),
       title: String(workspace.title || workspace.name || cwd || 'Workspace'),
       cwd,
+      manager: path.resolve(cwd || '').toLowerCase() === path.resolve(MANAGER_CWD).toLowerCase(),
       sessionIds: workspace.sessionIds || [],
       sessions: sessions.map((item) => ({
         id: item.sessionId,
@@ -100,12 +103,35 @@ async function workspaceSnapshot() {
   return { workspaces, sessionIds: ids, sessions: items.filter((item) => item.sessionId !== state.managerSessionId).map((item) => ({ id: item.sessionId, title: titleById.get(item.sessionId) || item.sessionId, cwd: item.cwd || '', running: !!item.running, updatedAt: item.updatedAt || 0 })) }
 }
 
+async function ensureManagerWorkspace() {
+  await mkdir(MANAGER_CWD, { recursive: true })
+  const registry = ctxRef.get('workspaceRegistry')
+  if (!registry || typeof registry.list !== 'function' || typeof registry.create !== 'function') throw new Error('workspaceRegistry.create/list unavailable')
+  const key = path.resolve(MANAGER_CWD).toLowerCase()
+  if (!registry.list().some((workspace) => path.resolve(workspace.cwd || workspace.path || '').toLowerCase() === key)) await registry.create(MANAGER_CWD)
+}
+
 async function ensureManagerSession(snapshot) {
   if (state.managerSessionId && snapshot.sessionIds.includes(state.managerSessionId)) return state.managerSessionId
-  const cwd = snapshot.workspaces.find((item) => item.cwd)?.cwd
-  if (!cwd) return ''
-  const created = await ctxRef.get('sessionController').create({ cwd })
-  state.managerSessionId = created.sessionId
+  const agents = ctxRef.get('agents')
+  const permissionPresets = ctxRef.permissionPresets
+  const permissionName = permissionPresets?.names?.find((name) => name === 'danger-full-access' || name === 'full-access')
+  if (!agents?.create || !permissionName) throw new Error('无法创建项目经理 Agent：Host 未提供 full unrestricted 权限预设')
+  const sessionId = randomUUID()
+  const agentPreset = ctxRef.agentPresets?.defaultId
+  const create = () => agents.create({
+    sessionId,
+    meta: { cwd: MANAGER_CWD, ...(agentPreset ? { agentPreset } : {}) },
+    setup: async (agentCtx, createdAgent) => {
+      if (ctxRef.agentPresets) await ctxRef.agentPresets.mount(agentCtx, agentPreset)
+      if (!createdAgent?.session) throw new Error('Host 未提供项目经理 session 对象')
+      permissionPresets.set(createdAgent.session, permissionName)
+    },
+  })
+  const handle = agents.withoutInitiator ? await agents.withoutInitiator(create) : await create()
+  const agent = handle?.agent
+  if (!agent) throw new Error('Host 未返回项目经理 Agent')
+  state.managerSessionId = agent.session?.header?.id || agent.session?.id || agent.id || sessionId
   await serial(persist)
   return state.managerSessionId
 }
@@ -113,7 +139,7 @@ async function ensureManagerSession(snapshot) {
 function matchWorkspace(input, snapshot) {
   const query = text(input).toLowerCase()
   const words = query.split(/[^\p{L}\p{N}._-]+/u).filter((word) => word.length > 1)
-  const scored = snapshot.workspaces.map((workspace) => {
+  const scored = snapshot.workspaces.filter((workspace) => !workspace.manager).map((workspace) => {
     const name = `${workspace.title} ${workspace.cwd}`.toLowerCase()
     const score = words.reduce((sum, word) => sum + (name.includes(word) ? Math.max(1, word.length) : 0), 0)
     return { workspace, score }
@@ -125,14 +151,14 @@ function userMessage(message) {
   return { id: randomUUID(), role: 'user', content: [{ type: 'text', text: message }], source: { kind: 'user' } }
 }
 
-async function dispatch(input) {
+async function dispatchOne(input) {
   const description = text(input?.text)
   if (!description) throw badRequest('请输入要派发的任务')
   if (description.length > 20_000) throw badRequest('任务内容最多 20000 个字符')
   const controller = ctxRef.get('sessionController')
   if (!controller) throw new Error('Session controller unavailable')
   const snapshot = await workspaceSnapshot()
-  let workspace = snapshot.workspaces.find((item) => item.id === input?.workspaceId) || matchWorkspace(description, snapshot)
+  let workspace = snapshot.workspaces.find((item) => item.id === input?.workspaceId && !item.manager) || matchWorkspace(description, snapshot)
   if (input?.sessionId && !input?.workspaceId) workspace = snapshot.workspaces.find((item) => item.sessionIds.includes(input.sessionId)) || null
   if (!workspace) return { needsChoice: true, workspaces: snapshot.workspaces, reason: 'No workspace matched the task.' }
 
@@ -186,6 +212,18 @@ async function dispatch(input) {
   return { task, sessionId }
 }
 
+async function dispatch(input) {
+  const ids = [...new Set(Array.isArray(input?.workspaceIds) ? input.workspaceIds.filter((id) => typeof id === 'string' && id) : [])]
+  if (!ids.length) return dispatchOne(input)
+  if (ids.length > 8) throw badRequest('一次最多并发派发到 8 个工作区')
+  if (input?.mode === 'continue') throw badRequest('续用模式请从会话选择器指定一个会话')
+  const results = await Promise.allSettled(ids.map((workspaceId) => dispatchOne({ ...input, workspaceId, sessionId: '', mode: 'new' })))
+  return {
+    tasks: results.filter((result) => result.status === 'fulfilled').map((result) => result.value.task),
+    failures: results.flatMap((result, index) => result.status === 'rejected' ? [{ workspaceId: ids[index], error: result.reason?.message || String(result.reason) }] : []),
+  }
+}
+
 async function forgetSessionState(sessionId) {
   return serial(async () => {
     await load()
@@ -226,8 +264,7 @@ function captureEvent(session, event) {
 export async function apply(ctx) {
   ctxRef = ctx
   await load().catch((error) => console.error('project-manager: state load failed', error))
-  const disposeSessionDeleteFilter = installSessionDeleteFilter(ctx, process.env.DSH_HOME || path.join(os.homedir(), '.dsh'))
-  ctx.effect?.(disposeSessionDeleteFilter)
+  let deletionGuardError
   const route = (method, pathName, handler) => ctx.effect(() => ctx.connection.fetch.register({
     path: pathName,
     methods: [method],
@@ -238,13 +275,19 @@ export async function apply(ctx) {
     },
   }))
 
-  route('GET', '/api/project-manager/state', async () => {
+  route('GET', `${API}/state`, async () => {
     await load()
+    await ensureManagerWorkspace()
     const snapshot = await workspaceSnapshot()
     return { ...snapshot, managerSessionId: await ensureManagerSession(snapshot), tasks: [...state.tasks].reverse() }
   })
-  route('POST', '/api/project-manager/dispatch', async (request) => dispatch(await readBody(request)))
-  route('POST', '/api/project-manager/delete-session', async (request) => {
+  route('POST', `${API}/dispatch`, async (request) => dispatch(await readBody(request)))
+  route('POST', `${API}/delete-session`, async (request) => {
+    if (deletionGuardError) {
+      const error = new Error(`永久删除服务未能初始化：${deletionGuardError.message || deletionGuardError}`)
+      error.status = 503
+      throw error
+    }
     const input = await readBody(request)
     const result = await deleteSession(ctx, input.sessionId, { dryRun: input.dryRun === true })
     if (result.complete && !result.dryRun) {
@@ -256,6 +299,14 @@ export async function apply(ctx) {
     }
     return result
   })
+
+  try {
+    const disposeSessionDeleteFilter = installSessionDeleteFilter(ctx, process.env.DSH_HOME || path.join(os.homedir(), '.dsh'))
+    ctx.effect?.(disposeSessionDeleteFilter)
+  } catch (error) {
+    deletionGuardError = error
+    console.error('project-manager: permanent-delete guard unavailable', error)
+  }
 
   ctx.on?.('session/event', captureEvent)
 }

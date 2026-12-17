@@ -1,19 +1,28 @@
 window.__ModuleLoader__.load({
-  id: '@local/dsh-project-manager',
+  id: 'dsh-project-manager',
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const API = '/api/project-manager'
+    const API = '/api/FJCPC-EDU/dsh-project-manager'
     const NS = 'project-manager'
     const panel = 'project-manager'
     let enterManagerSession = () => {}
 
     function Button({ children, ...props }) { return h('button', { ...props, style: { padding: '7px 10px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', ...props.style } }, children) }
+    async function readResponse(response) {
+      const body = await response.text()
+      let result
+      try { result = body ? JSON.parse(body) : {} }
+      catch { throw new Error(`HTTP ${response.status}: ${body.slice(0, 300) || response.statusText || 'empty response'}`) }
+      if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`)
+      return result
+    }
 
     function ManagerPanel() {
       const [data, setData] = React.useState(null)
       const [text, setText] = React.useState('')
       const [workspaceId, setWorkspaceId] = React.useState('')
+      const [workspaceIds, setWorkspaceIds] = React.useState([])
       const [sessionId, setSessionId] = React.useState('')
       const [mode, setMode] = React.useState('auto')
       const [busy, setBusy] = React.useState(false)
@@ -21,8 +30,7 @@ window.__ModuleLoader__.load({
 
       const reload = React.useCallback(async () => {
         const response = await fetch(`${API}/state`, { cache: 'no-store' })
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        setData(await response.json())
+        setData(await readResponse(response))
       }, [])
       React.useEffect(() => {
         void reload().catch((error) => setNotice(error.message))
@@ -36,15 +44,14 @@ window.__ModuleLoader__.load({
         event.preventDefault()
         setBusy(true); setNotice('正在派发…')
         try {
-          const response = await fetch(`${API}/dispatch`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, workspaceId, sessionId, mode }) })
-          const result = await response.json()
-          if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`)
+          const response = await fetch(`${API}/dispatch`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, workspaceId, workspaceIds, sessionId, mode }) })
+          const result = await readResponse(response)
           if (result.needsChoice) {
             setNotice('请先选择目标工作区。')
             return
           }
-          setText(''); setSessionId('')
-          setNotice(`已派发到 ${result.task.workspace} · ${result.sessionId}`)
+          setText(''); setSessionId(''); setWorkspaceIds([])
+          setNotice(result.tasks ? `已并发派发 ${result.tasks.length} 个工作区${result.failures.length ? `；失败：${result.failures.map((item) => `${item.workspaceId}: ${item.error}`).join('；')}` : '。'}` : `已派发到 ${result.task.workspace} · ${result.sessionId}`)
           await reload()
         } catch (error) { setNotice(error.message || String(error)) }
         finally { setBusy(false) }
@@ -62,9 +69,9 @@ window.__ModuleLoader__.load({
           h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
             h('select', { value: workspaceId, onChange: (event) => { setWorkspaceId(event.target.value); setSessionId('') }, style: { minWidth: 210, padding: 8, borderRadius: 8, color: 'inherit', background: 'var(--dsw-alias-bg-layer-1)' } },
               h('option', { value: '' }, '自动匹配工作区'),
-              (data?.workspaces || []).map((item) => h('option', { key: item.id, value: item.id }, `${item.title}${item.cwd ? ` · ${item.cwd}` : ''}`)),
+              (data?.workspaces || []).filter((item) => !item.manager).map((item) => h('option', { key: item.id, value: item.id }, `${item.title}${item.cwd ? ` · ${item.cwd}` : ''}`)),
             ),
-            h('select', { value: mode, onChange: (event) => setMode(event.target.value), style: { padding: 8, borderRadius: 8, color: 'inherit', background: 'var(--dsw-alias-bg-layer-1)' } },
+            h('select', { value: mode, onChange: (event) => { setMode(event.target.value); if (event.target.value === 'continue') setWorkspaceIds([]) }, style: { padding: 8, borderRadius: 8, color: 'inherit', background: 'var(--dsw-alias-bg-layer-1)' } },
               h('option', { value: 'auto' }, '自动续用/必要时新建'),
               h('option', { value: 'continue' }, '续用已有会话'),
               h('option', { value: 'new' }, '新建会话'),
@@ -73,7 +80,10 @@ window.__ModuleLoader__.load({
               h('option', { value: '' }, '选择目标会话'),
               sessions.map((item) => h('option', { key: item.id, value: item.id }, `${item.title}${item.running ? ' · 运行中' : ''}`)),
             ),
-            h(Button, { type: 'submit', disabled: busy || !text.trim(), style: { background: 'var(--dsw-alias-brand-primary)', color: 'white', border: 0 } }, busy ? '派发中…' : '派发任务'),
+            mode !== 'continue' && h('select', { multiple: true, value: workspaceIds, onChange: (event) => setWorkspaceIds(Array.from(event.target.selectedOptions, (option) => option.value)), 'aria-label': '并发目标工作区（可选）', title: 'Ctrl/⌘ 多选；选择后将并发派发到这些工作区', style: { minWidth: 210, maxWidth: '100%', padding: 8, borderRadius: 8, color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-1)' } },
+              (data?.workspaces || []).filter((item) => !item.manager).map((item) => h('option', { key: item.id, value: item.id }, item.title)),
+            ),
+            h(Button, { type: 'submit', disabled: busy || !text.trim() }, busy ? '派发中…' : '派发任务'),
           ),
         ),
         notice && h('p', { role: 'status', style: { color: 'var(--dsw-alias-label-secondary)' } }, notice),
@@ -97,8 +107,8 @@ window.__ModuleLoader__.load({
         setBusy(true); setError('')
         try {
           const response = await fetch(`${API}/delete-session`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId }) })
-          const result = await response.json()
-          if (!response.ok || result.complete !== true || result.failures?.length || result.failed?.length) throw new Error(result.error || result.failures?.map((item) => `${item.item}: ${item.error}`).join('; ') || result.failed?.join('; ') || '删除未完全成功')
+          const result = await readResponse(response)
+          if (result.complete !== true || result.failures?.length || result.failed?.length) throw new Error(result.error || result.failures?.map((item) => `${item.item}: ${item.error}`).join('; ') || result.failed?.join('; ') || '删除未完全成功')
           setError('已删除')
         } catch (reason) { setError(reason?.message || String(reason)) }
         finally { setBusy(false); setTimeout(() => setError(''), 4000) }

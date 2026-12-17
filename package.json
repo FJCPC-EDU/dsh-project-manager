@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-manager",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "DSH workspace session dispatch, progress reporting, and permanent session deletion",
   "type": "module",
   "license": "MIT",
